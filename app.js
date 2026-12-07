@@ -2,19 +2,22 @@
 /* Bebek Kamerası
    - "cam" rolü: bebek odasındaki Android telefon (kamera + mikrofon + hoparlör)
    - "parent" rolü: izleyen telefon (iPhone)
-   Bağlantı: PeerJS (WebRTC). Görüntü/ses doğrudan telefonlar arasında akar. */
+   Bağlantı: PeerJS (WebRTC). Görüntü/ses doğrudan telefonlar arasında, şifreli akar.
+   GİZLİLİK: Eşleştirme kodu (gizli anahtar) hiçbir sunucuya gitmez. Sunucu yalnızca kodun özetini (hash) görür.
+   Görüntü göndermeden önce iki taraf, bağlantının şifre parmak izlerini gizli anahtarla imzalayıp karşılıklı doğrular;
+   böylece aradaki sunucu bile araya girip izleyemez. STUN/TURN (Google vb.) kullanılmaz: sadece ev içi ağ. */
 (() => {
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const PREFIX = 'bebekkam-v1-';
-const PEER_OPTS = { debug: 1, config: { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }] } };
+const PREFIX = 'bebekkam-v2-';
+const PEER_OPTS = { debug: 1, config: { iceServers: [] } };
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
   del(k) { localStorage.removeItem(k); },
 };
-const QB = 'https://server8.mp3quran.net/afs/';
-const AY = 'https://everyayah.com/data/Alafasy_128kbps/';
+const QB = 'audio/';
+const AY = 'audio/';
 const CATALOG = [
   { id: 'brahms', cat: 'ninni', name: 'Brahms Ninnisi', sub: 'Yumuşak müzik kutusu', kind: 'synth' },
   { id: 'dahadun', cat: 'ninni', name: 'Daha Dün Annemizin', sub: 'Yumuşak müzik kutusu', kind: 'synth' },
@@ -36,8 +39,28 @@ const CATALOG = [
 function show(id) { $$('.screen').forEach(s => { s.hidden = s.id !== id; }); }
 let toastT;
 function toast(msg, ms = 3000) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, ms); }
-function makeCode() { const a = 'abcdefghjkmnpqrstuvwxyz23456789'; let s = ''; for (const b of crypto.getRandomValues(new Uint8Array(10))) s += a[b % a.length]; return s; }
+function makeCode() { const a = 'abcdefghjkmnpqrstuvwxyz23456789'; let s = ''; for (const b of crypto.getRandomValues(new Uint8Array(16))) s += a[b % a.length]; return s; }
 function cleanCode(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+function prettyCode(c) { return c.replace(/(.{4})(?=.)/g, '$1-'); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- Güvenlik: gizli anahtar, özet ve imza ---------- */
+const enc = new TextEncoder();
+const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+async function peerIdFor(code) { return PREFIX + hex(await crypto.subtle.digest('SHA-256', enc.encode('bebekkam-id|' + code))).slice(0, 32); }
+async function sign(code, msg) {
+  const k = await crypto.subtle.importKey('raw', enc.encode('bebekkam-key|' + code), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', k, enc.encode(msg)));
+}
+function sdpFp(sdp) { const m = /a=fingerprint:\S+ ([0-9A-Fa-f:]+)/.exec(sdp || ''); return m ? m[1].toUpperCase() : ''; }
+// Bir bağlantının [benim parmak izim, karşının parmak izi]
+async function fingerprints(pc) {
+  for (let i = 0; i < 150; i++) {
+    if (pc && pc.localDescription && pc.remoteDescription) { const l = sdpFp(pc.localDescription.sdp), r = sdpFp(pc.remoteDescription.sdp); if (l && r) return [l, r]; }
+    await sleep(100);
+  }
+  throw new Error('parmak izi alınamadı');
+}
 
 /* ---------- Ekran açık kalsın ---------- */
 let wantAwake = false, wakeLock = null;
@@ -222,8 +245,21 @@ const Player = {
     if (opts.timer !== undefined) this.setTimer(opts.timer);
     Cam.broadcastState();
   },
+  // Uygulamayla gelen ses dosyaları ilk çalışta telefona kaydedilir, sonra internetsiz çalar
+  async localUrl(url) {
+    if (url.startsWith('blob:') || !('caches' in window)) return url;
+    try {
+      const c = await caches.open('bebekkam-ses-v1');
+      let r = await c.match(url);
+      if (!r) { r = await fetch(url); if (!r.ok) return url; await c.put(url, r.clone()); }
+      if (this.cacheUrl) URL.revokeObjectURL(this.cacheUrl);
+      this.cacheUrl = URL.createObjectURL(await r.blob()); return this.cacheUrl;
+    } catch (e) { return url; }
+  },
   async playIdx(gen, fadeIn) {
-    const a = this.audio; a.src = this.list[this.idx]; a.volume = fadeIn ? 0 : this.vol;
+    const src = await this.localUrl(this.list[this.idx]);
+    if (gen !== this.gen) return false;
+    const a = this.audio; a.src = src; a.volume = fadeIn ? 0 : this.vol;
     try { await a.play(); } catch (e) { if (gen === this.gen) { if (e.name === 'NotAllowedError') this.markBlocked(); else { Cam.broadcast({ t: 'msg', text: 'Ses çalınamadı.' }); this.stop(0); } } return false; }
     if (gen !== this.gen) return false;
     if (fadeIn) this.fadeAudio(this.vol, 3);
@@ -276,23 +312,32 @@ const Cam = {
   sens: store.get('sens', 'orta'), own: [], started: false, netOk: false, dimT: null,
   async enter() {
     show('cam');
-    this.code = store.get('camCode', null);
-    if (!this.code) { this.code = makeCode(); store.set('camCode', this.code); }
-    $('#camCode').textContent = this.code;
+    this.code = store.get('camCode2', null);
+    if (!this.code) { this.code = makeCode(); store.set('camCode2', this.code); }
+    $('#camCode').textContent = prettyCode(this.code);
     this.renderQR();
     await this.loadOwn();
     $('#camStartBtn').onclick = () => { Player.unlock(); this.start(); };
     $('#camFlip').onclick = () => this.flip();
     $('#camDim').onclick = () => this.dim(true);
     $('#dimmer').onclick = () => { Player.unlock(); this.dim(false); };
+    $('#camNewCode').onclick = () => { if (confirm('Yeni kod oluşturulsun mu? Bağlı tüm telefonlar çıkarılır.')) this.newCode(); };
     $('#camReset').onclick = () => { if (confirm('Bu telefonun görevini değiştirmek istiyor musunuz?')) { store.del('role'); store.del('camAuto'); location.href = location.pathname; } };
     $('#camFile').onchange = async e => { const f = e.target.files[0]; e.target.value = ''; if (f) { await this.addOwn(f.name.replace(/\.[^.]+$/, ''), f.type, f); toast('Ses eklendi'); } };
     document.addEventListener('pointerdown', () => { Player.unlock(); this.armDim(); }, true);
     // Daha önce başlatıldıysa otomatik başlat (izin verilmişse dokunmadan açılır)
     if (store.get('camAuto', false)) this.start();
   },
+  newCode() {
+    this.code = makeCode(); store.set('camCode2', this.code); store.del('paired');
+    $('#camCode').textContent = prettyCode(this.code); this.renderQR();
+    for (const e of [...this.parents.values()]) this.drop(e.conn);
+    if (this.started) this.connectPeer();
+    this.updateStatus(); toast('Yeni kod oluşturuldu. iPhone ile yeniden okutun.', 5000);
+  },
   renderQR() {
-    const url = location.origin + location.pathname + '?e=' + this.code;
+    // Kod adresin # kısmında: bu kısım tarayıcı tarafından hiçbir sunucuya gönderilmez
+    const url = location.origin + location.pathname + '#' + this.code;
     try { const q = qrcode(0, 'M'); q.addData(url); q.make(); $('#qr').innerHTML = q.createSvgTag({ cellSize: 5, margin: 2, scalable: true }); } catch (e) { $('#qr').textContent = url; }
   },
   setStatus(text, cls) { $('#camStatus').textContent = text; $('#camDot').className = 'dot ' + (cls || ''); $('#dimDot').className = 'dot ' + (cls || ''); },
@@ -305,7 +350,7 @@ const Cam = {
     }
     this.started = true; store.set('camAuto', true);
     $('#camStartBox').hidden = true; $('#camMain').hidden = false;
-    Player.init(); this.startDetector(); this.connectPeer(); keepAwake(); this.armDim();
+    Player.init(); this.placeholder = this.makePlaceholder(); this.startDetector(); this.connectPeer(); keepAwake(); this.armDim();
     this.updateSoundWarn();
     setInterval(() => this.checkParents(), 5000);
     setInterval(() => this.broadcastState(), 5000);
@@ -318,6 +363,23 @@ const Cam = {
     this.stream = s; $('#camPreview').srcObject = s;
     s.getTracks().forEach(t => t.addEventListener('ended', () => this.setStatus('Kamera kapandı. Sayfayı yenileyin.', 'bad')));
   },
+  // Doğrulama bitene kadar gönderilen boş (siyah, sessiz) yayın
+  makePlaceholder() {
+    const c = document.createElement('canvas'); c.width = 160; c.height = 120; const g = c.getContext('2d');
+    const paint = () => { g.fillStyle = '#000'; g.fillRect(0, 0, 160, 120); };
+    paint(); setInterval(paint, 500);
+    const v = c.captureStream(2).getVideoTracks()[0];
+    const au = Player.ctx.createMediaStreamDestination().stream.getAudioTracks()[0];
+    return new MediaStream([v, au]);
+  },
+  async applyTracks(entry) {
+    const pc = entry.call && entry.call.peerConnection; if (!pc) return;
+    for (const s of pc.getSenders()) {
+      if (!s.track) continue;
+      const real = s.track.kind === 'video' ? this.stream.getVideoTracks()[0] : this.stream.getAudioTracks()[0];
+      if (real && s.track !== real) await s.replaceTrack(real);
+    }
+  },
   videoC() { return { facingMode: { ideal: this.facing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 15, max: 20 } }; },
   async flip() {
     if (!this.stream) return;
@@ -328,17 +390,15 @@ const Cam = {
       const vs = await navigator.mediaDevices.getUserMedia({ video: this.videoC() });
       const nt = vs.getVideoTracks()[0]; this.stream.addTrack(nt);
       $('#camPreview').srcObject = this.stream;
-      for (const p of this.parents.values()) {
-        const pc = p.call && p.call.peerConnection; if (!pc) continue;
-        const snd = pc.getSenders().find(x => x.track === null || (x.track && x.track.kind === 'video'));
-        if (snd) await snd.replaceTrack(nt);
-      }
+      for (const p of this.parents.values()) if (p.live) await this.applyTracks(p);
       this.broadcast({ t: 'msg', text: 'Kamera çevrildi' });
     } catch (e) { this.broadcast({ t: 'msg', text: 'Kamera çevrilemedi' }); }
   },
-  connectPeer() {
-    if (this.peer) { try { this.peer.destroy(); } catch (e) {} }
-    const p = new Peer(PREFIX + this.code, PEER_OPTS); this.peer = p;
+  async connectPeer() {
+    if (this.peer) { try { this.peer.destroy(); } catch (e) {} this.peer = null; }
+    const myCode = this.code; const id = await peerIdFor(myCode);
+    if (myCode !== this.code) return;
+    const p = new Peer(id, PEER_OPTS); this.peer = p;
     this.setStatus('Bağlantı kuruluyor…');
     p.on('open', () => { this.netOk = true; this.updateStatus(); });
     p.on('connection', conn => this.onConn(conn));
@@ -361,18 +421,13 @@ const Cam = {
     else if (n === 0) this.setStatus('Hazır – izleyen telefon bekleniyor', '');
     else this.setStatus(n === 1 ? 'İzleniyor (1 telefon bağlı)' : `İzleniyor (${n} telefon bağlı)`, 'ok');
     $('#pairCard').hidden = n > 0 && store.get('paired', false);
+    this.broadcastState();
   },
+  // Yeni bağlanan telefon önce gizli anahtarı bildiğini kanıtlamalı; kanıtlamazsa hiçbir şey gönderilmez
   onConn(conn) {
-    conn.on('open', () => {
-      const old = this.parents.get(conn.peer); if (old) this.drop(old.conn);
-      const entry = { conn, call: null, last: Date.now() };
-      this.parents.set(conn.peer, entry);
-      store.set('paired', true);
-      entry.call = this.peer.call(conn.peer, this.stream);
-      if (entry.call) entry.call.on('close', () => {});
-      this.sendState(conn); this.updateStatus();
-    });
-    conn.on('data', d => this.onCmd(d, conn));
+    const entry = { conn, call: null, last: Date.now(), authed: false, live: false };
+    conn.on('open', () => { entry.authT = setTimeout(() => { if (!entry.authed) { try { conn.close(); } catch (e) {} } }, 15000); });
+    conn.on('data', d => this.onCmd(d, conn, entry));
     conn.on('close', () => this.drop(conn));
     conn.on('error', () => this.drop(conn));
   },
@@ -385,16 +440,33 @@ const Cam = {
   stateMsg() {
     const c = Player.cur;
     return { t: 'state', playing: c ? { id: c.id, name: c.name } : null, vol: Player.vol, repeat: Player.repeat,
-      timerLeft: Player.timerEnd ? Math.max(0, Player.timerEnd - Date.now()) : 0, own: this.own, sens: this.sens, blocked: Player.blocked, facing: this.facing };
+      timerLeft: Player.timerEnd ? Math.max(0, Player.timerEnd - Date.now()) : 0, own: this.own, sens: this.sens, blocked: Player.blocked, facing: this.facing, viewers: this.parents.size };
   },
   sendState(conn) { try { conn.send(this.stateMsg()); } catch (e) {} },
   broadcastState() { if (this.parents) this.broadcast(this.stateMsg()); },
-  async onCmd(d, conn) {
-    const e = this.parents.get(conn.peer); if (e) e.last = Date.now();
+  async onCmd(d, conn, entry) {
     if (!d || typeof d !== 'object') return;
+    if (!entry.authed) {
+      if (d.t !== 'hello' || typeof d.mac !== 'string' || entry.checking) return;
+      entry.checking = true;
+      let ok = false;
+      try {
+        const [l, r] = await fingerprints(conn.peerConnection);
+        ok = d.mac === await sign(this.code, 'par-data|' + r + '|' + l);
+        if (ok) conn.send({ t: 'auth', mac: await sign(this.code, 'cam-data|' + l + '|' + r) });
+      } catch (e) { ok = false; }
+      if (!ok) { console.warn('Doğrulama başarısız: bağlantı reddedildi'); try { conn.close(); } catch (e) {} return; }
+      entry.authed = true; clearTimeout(entry.authT);
+      const old = this.parents.get(conn.peer); if (old && old.conn !== conn) this.drop(old.conn);
+      this.parents.set(conn.peer, entry); store.set('paired', true);
+      entry.call = this.peer.call(conn.peer, this.placeholder);
+      this.sendState(conn); this.updateStatus();
+      return;
+    }
+    entry.last = Date.now();
     switch (d.t) {
       case 'ping': conn.send({ t: 'pong' }); break;
-      case 'hello': this.sendState(conn); break;
+      case 'mauth': await this.goLive(entry, d.mac); break;
       case 'play': await Player.play(d.id, { repeat: d.repeat, timer: d.timer }); break;
       case 'stop': Player.stop(1.5); break;
       case 'vol': Player.setVol(Number(d.v)); break;
@@ -409,6 +481,15 @@ const Cam = {
       }
       case 'delfile': await this.delOwn(d.id); break;
     }
+  },
+  // Görüntü bağlantısının da aynı telefona ait olduğunu doğrula, sonra gerçek kamera/mikrofonu aç
+  async goLive(entry, mac) {
+    if (entry.live || !entry.call) return;
+    try {
+      const [l, r] = await fingerprints(entry.call.peerConnection);
+      if (mac !== await sign(this.code, 'par-media|' + r + '|' + l)) { this.drop(entry.conn); return; }
+      entry.live = true; await this.applyTracks(entry);
+    } catch (e) { this.drop(entry.conn); }
   },
   async loadOwn() {
     try { const all = await DB.all(); this.own = all.sort((a, b) => a.at - b.at).map(x => ({ id: x.id, name: x.name })); } catch (e) { this.own = []; }
@@ -520,27 +601,34 @@ const Par = {
   },
   renderMute() { const b = $('#pMute'); b.textContent = this.sound ? '🔊 Ses açık' : '🔇 Sesi aç'; b.classList.toggle('on', this.sound); },
   setStatus(text, cls) { $('#pStatusText').textContent = text; $('#pDot').className = 'dot ' + (cls || ''); },
-  send(m) { if (this.conn && this.conn.open) { try { this.conn.send(m); return true; } catch (e) {} } toast('Bebek odasına bağlı değil'); return false; },
+  send(m) { if (this.authed && this.conn && this.conn.open) { try { this.conn.send(m); return true; } catch (e) {} } toast('Bebek odasına bağlı değil'); return false; },
   cleanup() {
     try { this.call && this.call.close(); } catch (e) {} try { this.conn && this.conn.close(); } catch (e) {} try { this.peer && this.peer.destroy(); } catch (e) {}
-    this.call = this.conn = this.peer = null;
+    this.call = this.conn = this.peer = null; this.authed = false;
   },
   reconnect(delay = 3000) { if (this.reT) return; this.reT = setTimeout(() => { this.reT = null; this.connect(); }, delay); },
-  connect() {
+  async connect() {
     this.cleanup(); this.last = Date.now();
     if (!this.gotVideo) this.setStatus('Bağlanıyor…');
+    if (!this.target) this.target = await peerIdFor(this.code);
     const p = new Peer(PEER_OPTS); this.peer = p;
     p.on('open', () => {
       if (p !== this.peer) return;
-      const c = p.connect(PREFIX + this.code, { reliable: true }); this.conn = c;
-      c.on('open', () => { this.last = Date.now(); c.send({ t: 'hello' }); });
+      const c = p.connect(this.target, { reliable: true }); this.conn = c;
+      // Gizli anahtarı bildiğimizi kanıtla (anahtarın kendisi gönderilmez)
+      c.on('open', async () => {
+        this.last = Date.now();
+        try { const [l, r] = await fingerprints(c.peerConnection); c.send({ t: 'hello', mac: await sign(this.code, 'par-data|' + l + '|' + r) }); } catch (e) { this.reconnect(); }
+      });
       c.on('data', d => this.onData(d));
       c.on('close', () => { if (c === this.conn) { this.lost(); this.reconnect(); } });
       c.on('error', () => { if (c === this.conn) this.reconnect(); });
     });
     p.on('call', call => {
+      if (call.peer !== this.target) { call.close(); return; }
       if (this.call) { try { this.call.close(); } catch (e) {} }
       this.call = call; call.answer();
+      this.proveMedia(call);
       call.on('stream', s => {
         const v = $('#pVideo'); v.srcObject = s; this.gotVideo = true;
         v.play().catch(() => { v.muted = true; this.sound = false; this.renderMute(); v.play().catch(() => {}); });
@@ -551,20 +639,35 @@ const Par = {
     });
     p.on('error', err => {
       if (p !== this.peer) return;
-      if (err.type === 'peer-unavailable') this.setStatus('Bebek odasındaki telefon bulunamadı', 'bad');
+      if (err.type === 'peer-unavailable') this.setStatus('Odadaki telefon bulunamadı (kapalı ya da kod değişti)', 'bad');
       else this.setStatus('Bağlantı sorunu, tekrar deneniyor…', 'bad');
       this.lost(); this.reconnect(4000);
     });
   },
+  // Görüntü bağlantısının bize ait olduğunu kanıtla; odadaki telefon ancak bundan sonra gerçek görüntüyü açar
+  async proveMedia(call) {
+    for (let i = 0; i < 100 && !this.authed; i++) await sleep(100);
+    if (!this.authed || call !== this.call) return;
+    try { const [l, r] = await fingerprints(call.peerConnection); this.conn.send({ t: 'mauth', mac: await sign(this.code, 'par-media|' + l + '|' + r) }); } catch (e) { this.reconnect(); }
+  },
   lost() { this.gotVideo = false; $('#pWait').hidden = false; $('#pMeter').style.width = '0'; },
   watch() {
-    if (this.conn && this.conn.open) { try { this.conn.send({ t: 'ping' }); } catch (e) {} }
+    if (this.authed && this.conn && this.conn.open) { try { this.conn.send({ t: 'ping' }); } catch (e) {} }
     if (Date.now() - this.last > 14000) { this.setStatus('Bağlantı koptu, tekrar deneniyor…', 'bad'); this.lost(); this.reconnect(0); }
     if (this.state && this.state.playing && this.state.timerLeft) { this.state.timerLeft = Math.max(0, this.state.timerLeft - 3000); this.renderTimer(); }
   },
-  onData(d) {
+  async onData(d) {
     this.last = Date.now();
     if (!d || typeof d !== 'object') return;
+    if (!this.authed) {
+      // Karşıdaki telefon da anahtarı bildiğini kanıtlamalı
+      if (d.t !== 'auth') return;
+      const c = this.conn; let ok = false;
+      try { const [l, r] = await fingerprints(c.peerConnection); ok = d.mac === await sign(this.code, 'cam-data|' + r + '|' + l); } catch (e) {}
+      if (c !== this.conn) return;
+      if (ok) { this.authed = true; return; }
+      this.setStatus('Güvenlik doğrulaması başarısız', 'bad'); this.cleanup(); this.reconnect(10000); return;
+    }
     if (d.t === 'lvl') $('#pMeter').style.width = Math.round(d.v * 100) + '%';
     else if (d.t === 'state') this.renderState(d);
     else if (d.t === 'cry') this.cry(d.at);
@@ -572,6 +675,12 @@ const Par = {
   },
   renderState(s) {
     this.state = s;
+    if (this.gotVideo) {
+      const n = s.viewers || 1;
+      if (n > 1) this.setStatus(`Bağlı · ${n} telefon izliyor`, 'bad'); else this.setStatus('Bağlı', 'ok');
+      if (n > (this.lastViewers || 1)) toast(`Dikkat: şu an ${n} telefon izliyor. Tanımadığınız biri ise odadaki telefonda "Yeni kod oluştur"a dokunun.`, 8000);
+      this.lastViewers = n;
+    }
     const p = s.playing;
     $('#pNowName').textContent = p ? p.name : 'Hiçbir şey çalmıyor';
     $('#pStop').hidden = !p; $('#pNow').classList.toggle('playing', !!p);
@@ -679,9 +788,9 @@ const Rec = {
    BAŞLANGIÇ
    ===================================================================== */
 function boot() {
-  const qs = new URLSearchParams(location.search);
-  const qCode = cleanCode(qs.get('e'));
-  if (qCode) { store.set('role', 'parent'); store.set('parentCode', qCode); }
+  // Kod adresin # kısmında gelir (sunuculara hiç gitmez)
+  const qCode = cleanCode(decodeURIComponent(location.hash.slice(1)));
+  if (qCode.length >= 12) { store.set('role', 'parent'); store.set('parentCode', qCode); }
   const role = store.get('role', null);
   if (role === 'cam') return Cam.enter();
   if (role === 'parent') {
@@ -697,9 +806,10 @@ function showPair() {
   show('pair');
   $('#pairBtn').onclick = () => {
     const c = cleanCode($('#pairInput').value);
-    if (c.length < 6) { toast('Kodu kontrol edin'); return; }
+    if (c.length !== 16) { toast('Kod 16 harf/rakam olmalı, kontrol edin'); return; }
     store.set('parentCode', c);
-    location.href = location.pathname + '?e=' + c; // ana ekrana eklenince kod adreste kalsın
+    history.replaceState(null, '', location.pathname + '#' + c); // ana ekrana eklenince kod adreste kalsın
+    Par.enter(c);
   };
   $('#pairBack').onclick = () => { store.del('role'); location.href = location.pathname; };
 }

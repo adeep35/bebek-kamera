@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="theme-color" content="#0f1630">
+<!-- Gizlilik kilidi: sayfa yalnızca kendi dosyalarına ve eşleştirme hizmetine bağlanabilir; başka hiçbir yere veri gönderemez -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data: mediastream:; connect-src 'self' https://0.peerjs.com wss://0.peerjs.com; font-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -12,7 +15,7 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
 <title>Bebek Kamerası</title>
-<link rel="stylesheet" href="style.css?v=1">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 
@@ -40,7 +43,7 @@
     <h1>Telefonları eşleştirin</h1>
     <p class="muted">Bebek odasındaki telefonun ekranında bir kare kod var. iPhone'un <b>Kamera</b> uygulamasını açıp o koda tutun ve çıkan bağlantıya dokunun.</p>
     <p class="muted small">Ya da ekranda yazan kodu buraya yazın:</p>
-    <input id="pairInput" class="text-in" placeholder="ör. ab3k9mxq2t" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <input id="pairInput" class="text-in" placeholder="ör. ab3k-9mxq-2tpw-h7cd" autocomplete="off" autocapitalize="off" spellcheck="false">
     <button class="btn primary wide" id="pairBtn">Bağlan</button>
     <button class="btn ghost wide" id="pairBack">Geri</button>
   </div>
@@ -81,6 +84,11 @@
       <label class="btn"><input type="file" id="camFile" accept="audio/*" hidden>📁 Ses dosyası ekle</label>
     </div>
 
+    <div class="card">
+      <h3>Güvenlik</h3>
+      <p class="small muted">Kare kodu bilen herkes bebeği izleyebilir. Kod başkasının eline geçtiyse yeni kod oluşturun; bağlı herkes çıkarılır, iPhone'u yeniden eşleştirmeniz gerekir.</p>
+      <button class="btn" id="camNewCode">🔑 Yeni kod oluştur</button>
+    </div>
     <button class="btn ghost small" id="camReset">Bu telefonun görevini değiştir</button>
   </div>
 
@@ -210,6 +218,6 @@
 
 <script src="lib/peerjs.min.js"></script>
 <script src="lib/qrcode.js"></script>
-<script src="app.js?v=1"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>
