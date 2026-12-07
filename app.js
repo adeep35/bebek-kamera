@@ -305,11 +305,65 @@ const Player = {
 };
 
 /* =====================================================================
+   AĞLAMA ALGILAYICI
+   Konuşmayı ağlamadan ayırmak için iki özelliğe bakar:
+   1) Sesin inceliği (temel frekans): yetişkin konuşması ~85–255 Hz, bebek ağlaması ~300–700 Hz
+   2) Süreklilik: ağlama saniyelerce süren uzun, ince seslerdir; konuşma kısa hecelerden oluşur
+   ===================================================================== */
+class CryDetector {
+  constructor(sampleRate) {
+    this.sr = sampleRate; this.base = -60; this.hist = []; this.lastAlert = -1e9;
+    this.ds = new Float32Array(1024);
+  }
+  // Sesin inceliğini (Hz) ve ne kadar "net bir ton" olduğunu (0–1) ölçer
+  pitch(buf) {
+    const step = Math.max(1, Math.round(this.sr / 24000)); // ~24 kHz'e indir
+    const sr = this.sr / step, n = Math.min(this.ds.length, Math.floor(buf.length / step)), x = this.ds;
+    let mean = 0; for (let i = 0; i < n; i++) { x[i] = buf[i * step]; mean += x[i]; } mean /= n;
+    for (let i = 0; i < n; i++) x[i] -= mean;
+    const minLag = Math.floor(sr / 900), maxLag = Math.min(Math.floor(sr / 150), n >> 1);
+    const W = n - maxLag; const corr = new Float32Array(maxLag + 1);
+    let e0 = 0; for (let i = 0; i < W; i++) e0 += x[i] * x[i];
+    if (e0 <= 1e-10) return { f0: 0, clarity: 0 };
+    let best = 0;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let c = 0, e1 = 0;
+      for (let i = 0; i < W; i++) { const y = x[i + lag]; c += x[i] * y; e1 += y * y; }
+      corr[lag] = e1 > 0 ? c / Math.sqrt(e0 * e1) : 0;
+      if (corr[lag] > best) best = corr[lag];
+    }
+    if (best < 0.3) return { f0: 0, clarity: best };
+    // Oktav hatasını önle: en iyiye yakın olan İLK tepeyi al
+    for (let lag = minLag + 1; lag < maxLag; lag++) {
+      if (corr[lag] >= 0.9 * best && corr[lag] >= corr[lag - 1] && corr[lag] >= corr[lag + 1]) return { f0: sr / lag, clarity: corr[lag] };
+    }
+    return { f0: 0, clarity: best };
+  }
+  // Her 100 ms'de bir çağrılır
+  push(buf, sens, playing, now) {
+    let s = 0; for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+    const db = 20 * Math.log10(Math.sqrt(s / buf.length) + 1e-9);
+    const cfg = { cok: { m: 8, need: 12 }, orta: { m: 12, need: 16 }, az: { m: 16, need: 22 } }[sens] || { m: 12, need: 16 };
+    const margin = cfg.m + (playing ? 8 : 0);
+    const loud = db > this.base + margin && db > -62;
+    this.base += (db - this.base) * (loud ? 0.002 : 0.03);
+    if (this.base < -85) this.base = -85;
+    let cryish = false, f0 = 0;
+    if (loud) { const p = this.pitch(buf); f0 = p.f0; cryish = p.clarity > 0.5 && f0 >= 290 && f0 <= 900; }
+    this.hist.push(cryish ? 1 : 0); if (this.hist.length > 50) this.hist.shift(); // son 5 saniye
+    const cnt = this.hist.reduce((a, b) => a + b, 0);
+    let alert = false;
+    if (sens !== 'off' && cnt >= cfg.need && now - this.lastAlert > 25000) { alert = true; this.lastAlert = now; this.hist = []; }
+    return { db, f0, cryish, cnt, alert };
+  }
+}
+
+/* =====================================================================
    BEBEK ODASI (Android)
    ===================================================================== */
 const Cam = {
   peer: null, stream: null, parents: new Map(), code: null, facing: store.get('facing', 'environment'),
-  sens: store.get('sens', 'orta'), own: [], started: false, netOk: false, dimT: null,
+  sens: store.get('sens2', 'cok'), own: [], started: false, netOk: false, dimT: null,
   async enter() {
     show('cam');
     this.code = store.get('camCode2', null);
@@ -472,7 +526,7 @@ const Cam = {
       case 'vol': Player.setVol(Number(d.v)); break;
       case 'repeat': Player.repeat = !!d.v; this.broadcastState(); break;
       case 'timer': Player.setTimer(Number(d.min) || 0); break;
-      case 'sens': this.sens = d.v; store.set('sens', d.v); this.broadcastState(); break;
+      case 'sens': this.sens = d.v; store.set('sens2', d.v); this.broadcastState(); break;
       case 'flip': await this.flip(); this.broadcastState(); break;
       case 'addfile': {
         try { await this.addOwn(String(d.name || 'Ses').slice(0, 60), d.mime || 'audio/mp4', new Blob([d.data], { type: d.mime || 'audio/mp4' })); conn.send({ t: 'msg', text: 'Ses bebek odasına kaydedildi ✓' }); }
@@ -524,24 +578,17 @@ const Cam = {
     const src = ctx.createMediaStreamSource(new MediaStream(this.stream.getAudioTracks()));
     const an = ctx.createAnalyser(); an.fftSize = 2048; src.connect(an);
     const buf = new Float32Array(an.fftSize);
-    let base = -60, hist = [], lastAlert = 0, tick = 0, wasRunning = false;
+    const det = new CryDetector(ctx.sampleRate); this.detector = det;
+    let tick = 0, wasRunning = false;
     ctx.onstatechange = () => this.updateSoundWarn();
     setInterval(() => {
       const running = ctx.state === 'running';
       if (running !== wasRunning) { wasRunning = running; this.updateSoundWarn(); }
       if (!running) return;
       an.getFloatTimeDomainData(buf);
-      let s = 0; for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
-      const db = 20 * Math.log10(Math.sqrt(s / buf.length) + 1e-9);
-      const margin = ({ cok: 9, orta: 14, az: 20 }[this.sens] || 14) + (Player.cur ? 8 : 0);
-      const loud = db > base + margin && db > -62;
-      base += (db - base) * (loud ? 0.002 : 0.03);
-      if (base < -85) base = -85;
-      hist.push(loud ? 1 : 0); if (hist.length > 30) hist.shift();
-      const cnt = hist.reduce((a, b) => a + b, 0);
-      const now = Date.now();
-      if (this.sens !== 'off' && cnt >= 12 && now - lastAlert > 25000) { lastAlert = now; this.broadcast({ t: 'cry', at: now }); }
-      if (++tick % 3 === 0) { const v = Math.max(0, Math.min(1, (db + 75) / 50)); this.broadcast({ t: 'lvl', v: Math.round(v * 100) / 100 }); }
+      const r = det.push(buf, this.sens, !!Player.cur, Date.now());
+      if (r.alert) this.broadcast({ t: 'cry', at: Date.now() });
+      if (++tick % 3 === 0) { const v = Math.max(0, Math.min(1, (r.db + 75) / 50)); this.broadcast({ t: 'lvl', v: Math.round(v * 100) / 100 }); }
     }, 100);
   },
 };
@@ -813,6 +860,6 @@ function showPair() {
   };
   $('#pairBack').onclick = () => { store.del('role'); location.href = location.pathname; };
 }
-window.__bebek = { Cam, Par, Player }; // test için
+window.__bebek = { Cam, Par, Player, CryDetector }; // test için
 boot();
 })();
