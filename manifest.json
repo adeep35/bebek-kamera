@@ -2,7 +2,7 @@
   "name": "Bebek Kamerası",
   "short_name": "Bebek Kamera",
   "display": "standalone",
-  "orientation": "portrait",
+  "orientation": "any",
   "background_color": "#0f1630",
   "theme_color": "#0f1630",
   "icons": [

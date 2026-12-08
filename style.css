@@ -114,3 +114,16 @@ input[type=range]{accent-color:var(--accent);height:30px;width:100%}
 .cry-ico{font-size:64px}
 
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#000c;color:#fff;padding:12px 18px;border-radius:14px;z-index:70;max-width:90vw;text-align:center}
+
+/* Tam ekran görüntü */
+.video-wait span{max-width:300px;text-align:center;padding:0 16px;line-height:1.4}
+.full-btn{position:absolute;right:10px;top:10px;border:0;border-radius:30px;padding:9px 13px;font-size:15px;
+  background:rgba(0,0,0,.6);color:#fff;backdrop-filter:blur(6px);z-index:2}
+.full-btn.exit,.full-meter{display:none}
+body.full .video-box{position:fixed;inset:0;z-index:30;border-radius:0;aspect-ratio:auto}
+body.full .full-btn{display:none}
+body.full .full-btn.exit{display:block;top:calc(10px + env(safe-area-inset-top));right:calc(10px + env(safe-area-inset-right))}
+body.full .mute-btn{bottom:calc(22px + env(safe-area-inset-bottom));right:calc(10px + env(safe-area-inset-right))}
+body.full .full-meter{display:block;position:absolute;left:calc(12px + env(safe-area-inset-left));right:calc(12px + env(safe-area-inset-right));
+  bottom:calc(8px + env(safe-area-inset-bottom));height:6px;background:rgba(255,255,255,.15);border-radius:6px;overflow:hidden}
+.full-meter div{height:100%;width:0;background:linear-gradient(90deg,var(--ok),var(--accent),var(--bad));transition:width .25s}

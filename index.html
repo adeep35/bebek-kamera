@@ -15,7 +15,7 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
 <title>Bebek Kamerası</title>
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 
@@ -109,7 +109,10 @@
 
   <div class="video-box">
     <video id="pVideo" autoplay playsinline muted></video>
-    <div class="video-wait" id="pWait"><div class="spinner"></div><span>Görüntü bekleniyor…</span></div>
+    <div class="video-wait" id="pWait"><div class="spinner"></div><span id="pWaitText">Görüntü bekleniyor…</span></div>
+    <button class="full-btn" id="pFull" aria-label="Tam ekran">⛶ Tam ekran</button>
+    <button class="full-btn exit" id="pFullExit">✕ Küçült</button>
+    <div class="full-meter"><div id="pMeter2"></div></div>
     <button class="mute-btn" id="pMute">🔇 Ses kapalı</button>
   </div>
 
@@ -218,6 +221,6 @@
 
 <script src="lib/peerjs.min.js"></script>
 <script src="lib/qrcode.js"></script>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

@@ -5,12 +5,14 @@
    Bağlantı: PeerJS (WebRTC). Görüntü/ses doğrudan telefonlar arasında, şifreli akar.
    GİZLİLİK: Eşleştirme kodu (gizli anahtar) hiçbir sunucuya gitmez. Sunucu yalnızca kodun özetini (hash) görür.
    Görüntü göndermeden önce iki taraf, bağlantının şifre parmak izlerini gizli anahtarla imzalayıp karşılıklı doğrular;
-   böylece aradaki sunucu bile araya girip izleyemez. STUN/TURN (Google vb.) kullanılmaz: sadece ev içi ağ. */
+   böylece aradaki sunucu bile araya girip izleyemez. TURN (aktarma sunucusu) kullanılmaz; görüntü doğrudan telefonlar arasında akar. */
 (() => {
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const PREFIX = 'bebekkam-v2-';
-const PEER_OPTS = { debug: 1, config: { iceServers: [] } };
+// STUN: telefonların birbirinin adresini bulmasına yardım eder. Görüntü/ses buradan GEÇMEZ; sadece IP adresini görür.
+// Cloudflare seçildi: PeerJS sunucusu zaten Cloudflare arkasında, yani yeni bir taraf eklenmiyor (Google yok).
+const PEER_OPTS = { debug: 1, config: { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }] } };
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
@@ -617,6 +619,9 @@ const Par = {
   },
   bindUI() {
     $('#pMute').onclick = () => this.setSound(!this.sound);
+    $('#pFull').onclick = () => this.setFull(true);
+    $('#pFullExit').onclick = () => this.setFull(false);
+    document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && this.full) this.setFull(false); });
     $('#pStop').onclick = () => this.send({ t: 'stop' });
     const vol = $('#pVol'); let vt;
     vol.oninput = () => { this.showVol(vol.value); clearTimeout(vt); vt = setTimeout(() => this.send({ t: 'vol', v: vol.value / 100 }), 120); this.volTouch = Date.now(); };
@@ -637,6 +642,15 @@ const Par = {
     this.timerMin = 0; this.markTimer(0);
     this.showVol(25);
   },
+  // Tam ekran: görüntü tüm ekranı kaplar (yan çevirince daha büyük). iPhone'da tarayıcı tam ekranı olmadığı için ekranı kendimiz kaplıyoruz.
+  setFull(on) {
+    this.full = on; document.body.classList.toggle('full', on);
+    const de = document.documentElement;
+    try {
+      if (on && de.requestFullscreen && !document.fullscreenElement) de.requestFullscreen().catch(() => {});
+      if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    } catch (e) {}
+  },
   applyBright(v) { const k = v / 100; $('#pVideo').style.filter = k > 1 ? `brightness(${k}) contrast(${1 + (k - 1) * 0.15})` : ''; },
   showVol(v) { $('#pVolVal').textContent = v; $('#pVol').value = v; $('#pVolWarn').hidden = v <= 60; },
   markTimer(min) { $$('#pTimerChips .chip').forEach(c => c.classList.toggle('active', Number(c.dataset.min) === min)); },
@@ -648,6 +662,8 @@ const Par = {
   },
   renderMute() { const b = $('#pMute'); b.textContent = this.sound ? '🔊 Ses açık' : '🔇 Sesi aç'; b.classList.toggle('on', this.sound); },
   setStatus(text, cls) { $('#pStatusText').textContent = text; $('#pDot').className = 'dot ' + (cls || ''); },
+  // Görüntü gelmeden önce hangi adımda olduğumuzu göster (sorun olursa nerede takıldığı anlaşılsın)
+  step(text) { if (!this.gotVideo) $('#pWaitText').textContent = text; },
   send(m) { if (this.authed && this.conn && this.conn.open) { try { this.conn.send(m); return true; } catch (e) {} } toast('Bebek odasına bağlı değil'); return false; },
   cleanup() {
     try { this.call && this.call.close(); } catch (e) {} try { this.conn && this.conn.close(); } catch (e) {} try { this.peer && this.peer.destroy(); } catch (e) {}
@@ -656,15 +672,19 @@ const Par = {
   reconnect(delay = 3000) { if (this.reT) return; this.reT = setTimeout(() => { this.reT = null; this.connect(); }, delay); },
   async connect() {
     this.cleanup(); this.last = Date.now();
-    if (!this.gotVideo) this.setStatus('Bağlanıyor…');
+    if (!this.gotVideo) { this.setStatus('Bağlanıyor…'); this.step('Odadaki telefon aranıyor…'); }
     if (!this.target) this.target = await peerIdFor(this.code);
     const p = new Peer(PEER_OPTS); this.peer = p;
     p.on('open', () => {
       if (p !== this.peer) return;
       const c = p.connect(this.target, { reliable: true }); this.conn = c;
+      this.step('Odadaki telefon bulundu, bağlantı kuruluyor…');
+      const cpc = c.peerConnection;
+      if (cpc) cpc.addEventListener('iceconnectionstatechange', () => { if (cpc.iceConnectionState === 'failed' && c === this.conn) this.noRoute(); });
+      setTimeout(() => { if (c === this.conn && !c.open) this.noRoute(); }, 12000);
       // Gizli anahtarı bildiğimizi kanıtla (anahtarın kendisi gönderilmez)
       c.on('open', async () => {
-        this.last = Date.now();
+        this.last = Date.now(); this.step('Bağlandı, güvenlik doğrulanıyor…');
         try { const [l, r] = await fingerprints(c.peerConnection); c.send({ t: 'hello', mac: await sign(this.code, 'par-data|' + l + '|' + r) }); } catch (e) { this.reconnect(); }
       });
       c.on('data', d => this.onData(d));
@@ -686,7 +706,7 @@ const Par = {
     });
     p.on('error', err => {
       if (p !== this.peer) return;
-      if (err.type === 'peer-unavailable') this.setStatus('Odadaki telefon bulunamadı (kapalı ya da kod değişti)', 'bad');
+      if (err.type === 'peer-unavailable') { this.setStatus('Odadaki telefon bulunamadı', 'bad'); this.step(`Odadaki telefon bulunamadı. Android'de uygulama açık mı ve üstte "Hazır" yazıyor mu?`); }
       else this.setStatus('Bağlantı sorunu, tekrar deneniyor…', 'bad');
       this.lost(); this.reconnect(4000);
     });
@@ -696,6 +716,10 @@ const Par = {
     for (let i = 0; i < 100 && !this.authed; i++) await sleep(100);
     if (!this.authed || call !== this.call) return;
     try { const [l, r] = await fingerprints(call.peerConnection); this.conn.send({ t: 'mauth', mac: await sign(this.code, 'par-media|' + l + '|' + r) }); } catch (e) { this.reconnect(); }
+  },
+  noRoute() {
+    this.setStatus('Telefonlar birbirine ulaşamıyor', 'bad');
+    this.step(`Telefonlar birbirine ulaşamıyor. İkisi de aynı ev Wi-Fi'ına bağlı mı? (iPhone'da mobil veri değil Wi-Fi açık olmalı)`);
   },
   lost() { this.gotVideo = false; $('#pWait').hidden = false; $('#pMeter').style.width = '0'; },
   watch() {
@@ -712,10 +736,10 @@ const Par = {
       const c = this.conn; let ok = false;
       try { const [l, r] = await fingerprints(c.peerConnection); ok = d.mac === await sign(this.code, 'cam-data|' + r + '|' + l); } catch (e) {}
       if (c !== this.conn) return;
-      if (ok) { this.authed = true; return; }
+      if (ok) { this.authed = true; this.step('Görüntü açılıyor…'); return; }
       this.setStatus('Güvenlik doğrulaması başarısız', 'bad'); this.cleanup(); this.reconnect(10000); return;
     }
-    if (d.t === 'lvl') $('#pMeter').style.width = Math.round(d.v * 100) + '%';
+    if (d.t === 'lvl') { const w = Math.round(d.v * 100) + '%'; $('#pMeter').style.width = w; $('#pMeter2').style.width = w; }
     else if (d.t === 'state') this.renderState(d);
     else if (d.t === 'cry') this.cry(d.at);
     else if (d.t === 'msg') toast(d.text);
