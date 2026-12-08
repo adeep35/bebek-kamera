@@ -613,12 +613,32 @@ const Par = {
   begin() {
     $('#pStartModal').hidden = true; this.started = true;
     const AC = window.AudioContext || window.webkitAudioContext;
-    try { this.actx = new AC(); const o = this.actx.createOscillator(), g = this.actx.createGain(); g.gain.value = 0.0001; o.connect(g); g.connect(this.actx.destination); o.start(); o.stop(this.actx.currentTime + 0.05); } catch (e) {}
+    // iPhone: sessiz modu (yan düğme) açık olsa bile bebek sesi ve uyarı duyulsun
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+    try {
+      const c = this.actx = new AC();
+      const o = c.createOscillator(), g = c.createGain(); g.gain.value = 0.0001; o.connect(g); g.connect(c.destination); o.start(); o.stop(c.currentTime + 0.05);
+      // Odadaki ses: kaynak → yükseltme → sınırlayıcı (cızırtı/patlama olmasın) → açma/kapama → hoparlör
+      this.boost = c.createGain(); this.boost.gain.value = store.get('boost', 3);
+      const comp = c.createDynamicsCompressor(); comp.threshold.value = -12; comp.knee.value = 6; comp.ratio.value = 12; comp.attack.value = 0.003; comp.release.value = 0.25;
+      this.out = c.createGain(); this.out.gain.value = 0;
+      this.probe = c.createAnalyser(); this.probe.fftSize = 1024;
+      this.boost.connect(comp); comp.connect(this.out); this.out.connect(c.destination);
+      c.onstatechange = () => this.renderMute();
+    } catch (e) { this.actx = null; this.out = null; }
+    this.useWA = !!this.out;
+    const v = $('#pVideo'); if (v.srcObject) this.attachAudio(v.srcObject);
     this.setSound(true);
+    // Uygulamaya geri dönünce ya da herhangi bir dokunuşta ses yeniden açılsın
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') this.wake(); });
+    document.addEventListener('pointerdown', () => this.wake(), true);
+    setInterval(() => this.checkAudio(), 1000);
     keepAwake();
   },
   bindUI() {
-    $('#pMute').onclick = () => this.setSound(!this.sound);
+    $('#pMute').onclick = () => this.setSound(!this.soundOn());
+    this.markBoost(store.get('boost', 3));
+    $$('#boostChips .chip').forEach(c => { c.onclick = () => { const k = Number(c.dataset.k); store.set('boost', k); if (this.boost) this.boost.gain.value = k; this.markBoost(k); this.setSound(true); }; });
     $('#pFull').onclick = () => this.setFull(true);
     $('#pFullExit').onclick = () => this.setFull(false);
     document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && this.full) this.setFull(false); });
@@ -655,12 +675,47 @@ const Par = {
   showVol(v) { $('#pVolVal').textContent = v; $('#pVol').value = v; $('#pVolWarn').hidden = v <= 60; },
   markTimer(min) { $$('#pTimerChips .chip').forEach(c => c.classList.toggle('active', Number(c.dataset.min) === min)); },
   markSens(s) { $$('#sensChips .chip').forEach(c => c.classList.toggle('active', c.dataset.s === s)); },
+  /* ---- Odadaki sesi iPhone'da çalma ----
+     Ses, görüntüden ayrı olarak telefonun ses motorundan çalınır: böylece yeniden bağlanınca da kendiliğinden devam eder,
+     sessiz modda da duyulur ve uzaktaki bebek sesi yükseltilebilir. Bu yol çalışmazsa eski yönteme (video sesi) geçilir. */
+  attachAudio(stream) {
+    if (!this.useWA || !stream.getAudioTracks().length) return;
+    try { this.src && this.src.disconnect(); } catch (e) {}
+    try { this.src = this.actx.createMediaStreamSource(stream); this.src.connect(this.boost); this.src.connect(this.probe); this.silentFor = 0; }
+    catch (e) { this.fallback(); }
+  },
+  // Ses motoru ses alamıyorsa (bazı telefonlarda olur): videonun kendi sesine geç
+  fallback() {
+    if (!this.useWA) return;
+    this.useWA = false; try { this.src && this.src.disconnect(); } catch (e) {} this.src = null;
+    if (this.out) this.out.gain.value = 0;
+    this.setSound(this.sound);
+  },
+  checkAudio() {
+    if (!this.useWA || !this.src || !this.gotVideo || !this.actx || this.actx.state !== 'running') return;
+    const buf = new Float32Array(this.probe.fftSize); this.probe.getFloatTimeDomainData(buf);
+    let peak = 0; for (const x of buf) peak = Math.max(peak, Math.abs(x));
+    // Odadaki telefon ses duyduğunu söylüyor ama buraya hiç ses gelmiyorsa
+    if (peak === 0 && (this.roomLvl || 0) > 0.15) { if (++this.silentFor >= 6) this.fallback(); } else this.silentFor = 0;
+  },
+  wake() {
+    if (this.actx && this.actx.state !== 'running') this.actx.resume().then(() => this.renderMute()).catch(() => {});
+    if (!this.useWA && this.sound) { const v = $('#pVideo'); if (v.paused || v.muted) { v.muted = false; v.play().catch(() => {}); } }
+  },
   setSound(on) {
-    const v = $('#pVideo'); this.sound = on; v.muted = !on;
-    v.play().catch(() => { v.muted = true; this.sound = false; v.play().catch(() => {}); this.renderMute(); });
+    this.sound = on; const v = $('#pVideo');
+    if (this.useWA) {
+      v.muted = true; this.out.gain.setTargetAtTime(on ? 1 : 0, this.actx.currentTime, 0.05);
+      if (on) this.actx.resume().then(() => this.renderMute()).catch(() => {});
+    } else {
+      v.muted = !on;
+      v.play().catch(() => { v.muted = true; this.sound = false; v.play().catch(() => {}); this.renderMute(); });
+    }
     this.renderMute();
   },
-  renderMute() { const b = $('#pMute'); b.textContent = this.sound ? '🔊 Ses açık' : '🔇 Sesi aç'; b.classList.toggle('on', this.sound); },
+  soundOn() { return this.sound && (!this.useWA || (this.actx && this.actx.state === 'running')); },
+  renderMute() { const b = $('#pMute'); const on = this.soundOn(); b.textContent = on ? '🔊 Ses açık' : '🔇 Sesi aç'; b.classList.toggle('on', on); },
+  markBoost(k) { $$('#boostChips .chip').forEach(c => c.classList.toggle('active', Number(c.dataset.k) === k)); },
   setStatus(text, cls) { $('#pStatusText').textContent = text; $('#pDot').className = 'dot ' + (cls || ''); },
   // Görüntü gelmeden önce hangi adımda olduğumuzu göster (sorun olursa nerede takıldığı anlaşılsın)
   step(text) { if (!this.gotVideo) $('#pWaitText').textContent = text; },
@@ -698,7 +753,8 @@ const Par = {
       this.proveMedia(call);
       call.on('stream', s => {
         const v = $('#pVideo'); v.srcObject = s; this.gotVideo = true;
-        v.play().catch(() => { v.muted = true; this.sound = false; this.renderMute(); v.play().catch(() => {}); });
+        if (this.useWA) { v.muted = true; v.play().catch(() => {}); this.attachAudio(s); }
+        else v.play().catch(() => { v.muted = true; this.sound = false; this.renderMute(); v.play().catch(() => {}); });
         $('#pWait').hidden = true; this.setStatus('Bağlı', 'ok');
       });
       const pc = call.peerConnection;
@@ -739,7 +795,7 @@ const Par = {
       if (ok) { this.authed = true; this.step('Görüntü açılıyor…'); return; }
       this.setStatus('Güvenlik doğrulaması başarısız', 'bad'); this.cleanup(); this.reconnect(10000); return;
     }
-    if (d.t === 'lvl') { const w = Math.round(d.v * 100) + '%'; $('#pMeter').style.width = w; $('#pMeter2').style.width = w; }
+    if (d.t === 'lvl') { this.roomLvl = d.v; const w = Math.round(d.v * 100) + '%'; $('#pMeter').style.width = w; $('#pMeter2').style.width = w; }
     else if (d.t === 'state') this.renderState(d);
     else if (d.t === 'cry') this.cry(d.at);
     else if (d.t === 'msg') toast(d.text);

@@ -186,6 +186,12 @@
         <button class="chip" data-s="orta">Orta</button>
         <button class="chip" data-s="cok">Çok duyarlı</button>
       </div>
+      <p class="small"><b>Dinleme sesi</b> (bebeğin sesi kısık geliyorsa artırın)</p>
+      <div class="chips" id="boostChips">
+        <button class="chip" data-k="1">Normal</button>
+        <button class="chip" data-k="3">Yüksek</button>
+        <button class="chip" data-k="6">Çok yüksek</button>
+      </div>
       <p class="small"><b>Görüntü parlaklığı</b> (oda karanlıksa artırın)</p>
       <input type="range" id="sBright" min="100" max="300" step="10" value="100">
       <div class="row gap"><button class="btn" id="sFlip">🔄 Odadaki kamerayı çevir</button></div>
@@ -221,6 +227,6 @@
 
 <script src="lib/peerjs.min.js"></script>
 <script src="lib/qrcode.js"></script>
-<script src="app.js?v=5"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>
